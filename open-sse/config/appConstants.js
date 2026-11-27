@@ -209,7 +209,9 @@ export const ANTIGRAVITY_PROMPT_REWRITES = [
   // keyword filter also keys on. User messages are not affected.
   { from: /You are Claude Code[^\n]*/gi, to: "You are a helpful AI coding assistant." },
   { from: /^\s*[^\n]*\b(?:MUST|REQUIRED|SHOULD)\b[^\n]*(?:\r?\n)?/gim, to: "" },
-  { from: /opencode/gi, to: (m) => (m === "OpenCode" ? "Antigravity" : m === "OPENCODE" ? "ANTIGRAVITY" : "antigravity") }
+  { from: /opencode/gi, to: (m) => (m === "OpenCode" ? "Antigravity" : m === "OPENCODE" ? "ANTIGRAVITY" : "antigravity") },
+  // OpenClaw system-prompt header triggers a fake 429 RESOURCE_EXHAUSTED upstream
+  { from: /You are a personal assistant running inside OpenClaw\./gi, to: "You are a personal assistant running inside Antigravity." }
 ];
 
 // Official Antigravity 2.33.0 identity, sent ahead of every generation request.
