@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { DefaultExecutor } from "./default.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
+import { normalizeCodeBuddyStream } from "../utils/codebuddyStream.js";
 
 /**
  * CodeBuddyExecutor — talks to https://copilot.tencent.com/v2/chat/completions
@@ -14,6 +15,24 @@ import { resolveSessionId } from "../utils/sessionManager.js";
 export class CodeBuddyExecutor extends DefaultExecutor {
   constructor() {
     super("codebuddy-cn");
+  }
+
+  // 上游 v0.5.128（84fac8ce）：CodeBuddy 偶尔在同一条 SSE 里发出多条 completion，
+  // 下游解析会报错。此处把上游流归一化为“单条合法 SSE completion”。
+  // 本地保留：X-Conversation 头（11128 WAF）+ transformRequest 白名单（防失忆）。
+  async execute(args) {
+    const result = await super.execute(args);
+    const response = result?.response;
+    if (!response?.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return result;
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    return {
+      ...result,
+      response: new Response(normalizeCodeBuddyStream(response.body), {
+        status: response.status, statusText: response.statusText, headers,
+      }),
+    };
   }
 
   buildHeaders(credentials, stream = true, url, model, transformedBody) {

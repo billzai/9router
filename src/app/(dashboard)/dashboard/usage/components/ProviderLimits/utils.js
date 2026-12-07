@@ -363,6 +363,61 @@ export function getHiddenQuotaRows(provider, quotas = [], quotaVisibility = {}) 
  * @param {Object} data - Raw quota data from provider
  * @returns {Array<Object>} Normalized quota objects with { name, used, total, resetAt }
  */
+export function sortAntigravityQuotas(quotas) {
+  const AG_FAMILY_ORDER = {
+    gemini_weekly: 0,
+    gemini_session: 1,
+    gemini: 1,
+    claude_gpt_weekly: 2,
+    claude_gpt_session: 3,
+    claude: 3,
+    gemini_argon_weekly: 4,
+    gemini_argon_session: 5,
+    gemini_argon: 5,
+  };
+  return [...quotas].sort((a, b) => {
+    const keyA = a.modelKey || a.name || "";
+    const keyB = b.modelKey || b.name || "";
+    const orderA = AG_FAMILY_ORDER[keyA] ?? 50;
+    const orderB = AG_FAMILY_ORDER[keyB] ?? 50;
+    if (orderA !== orderB) return orderA - orderB;
+    return String(a.name || "").localeCompare(String(b.name || ""));
+  });
+}
+
+export function getCodeBuddyCredits(quota) {
+  if (quota?.raw?.summary) {
+    return {
+      total: Number(quota.raw.summary.totalCapacity) || 0,
+      used: Number(quota.raw.summary.totalUsed) || 0,
+      remaining: Number(quota.raw.summary.totalRemaining) || 0,
+    };
+  }
+  let total = 0, used = 0, remaining = 0;
+  for (const q of quota?.quotas || []) {
+    const t = Number(q.total) || 0;
+    const u = Number(q.used) || 0;
+    const r = q.remaining !== undefined ? Number(q.remaining) : Math.max(0, t - u);
+    total += t; used += u; remaining += r;
+  }
+  return {
+    total: Number(total.toFixed(2)),
+    used: Number(used.toFixed(2)),
+    remaining: Number(remaining.toFixed(2)),
+  };
+}
+
+// Antigravity 汇总桶判定：只有 weekly/session 桶存在时才套用族长排序
+const AG_SUMMARY_KEYS = new Set([
+  "gemini_weekly", "gemini_session",
+  "claude_gpt_weekly", "claude_gpt_session",
+  "gemini_argon_weekly", "gemini_argon_session",
+]);
+
+export function hasAntigravitySummary(quotas) {
+  return quotas.some((q) => AG_SUMMARY_KEYS.has(q.modelKey || q.name || ""));
+}
+
 export function parseQuotaData(provider, data) {
   if (!data || typeof data !== "object") return [];
 
@@ -404,20 +459,7 @@ export function parseQuotaData(provider, data) {
           const hasClaudeWeekly = Boolean(data.quotas.claude_gpt_weekly);
           const hasClaudeSession = Boolean(data.quotas.claude_gpt_session);
 
-          // Antigravity family groups: Gemini (7d+5h), Claude & GPT (7d+5h)
-          // 1. Gemini Family
-          if (hasGeminiWeekly) {
-            summaryModels.filter(([k]) => k === "gemini_weekly").forEach(([modelKey, quota]) => {
-              normalizedQuotas.push({
-                name: quota.displayName || modelKey,
-                modelKey,
-                used: quota.used || 0,
-                total: quota.total || 0,
-                resetAt: quota.resetAt || null,
-                remainingPercentage: quota.remainingPercentage,
-              });
-            });
-          }
+          // 1. Gemini Family (Flash / Pro):
           if (hasGeminiSession) {
             summaryModels.filter(([k]) => k === "gemini_session").forEach(([modelKey, quota]) => {
               normalizedQuotas.push({
@@ -449,9 +491,9 @@ export function parseQuotaData(provider, data) {
             }
           }
 
-          // 2. Claude & GPT Family
-          if (hasClaudeWeekly) {
-            summaryModels.filter(([k]) => k === "claude_gpt_weekly").forEach(([modelKey, quota]) => {
+          // Show Gemini weekly row if present
+          if (hasGeminiWeekly) {
+            summaryModels.filter(([k]) => k === "gemini_weekly").forEach(([modelKey, quota]) => {
               normalizedQuotas.push({
                 name: quota.displayName || modelKey,
                 modelKey,
@@ -462,6 +504,55 @@ export function parseQuotaData(provider, data) {
               });
             });
           }
+
+          // 1b. Gemini 4 Argon Family (separate quota bucket on Pro plans):
+          if (hasArgonSession) {
+            summaryModels.filter(([k]) => k === "gemini_argon_session").forEach(([modelKey, quota]) => {
+              normalizedQuotas.push({
+                name: quota.displayName || modelKey,
+                modelKey,
+                used: quota.used || 0,
+                total: quota.total || 0,
+                resetAt: quota.resetAt || null,
+                remainingPercentage: quota.remainingPercentage,
+              });
+            });
+          } else if (!hasArgonWeekly && argonModels.length > 0) {
+            const rep = argonModels.reduce((min, cur) =>
+              (cur[1].remainingPercentage ?? 100) < (min[1].remainingPercentage ?? 100) ? cur : min
+            )[1];
+            const geminiSessionResetAt = data.quotas.gemini_session?.resetAt;
+            const geminiWeeklyResetAt = data.quotas.gemini_weekly?.resetAt;
+            const sharesMainGeminiPool =
+              (hasGeminiSession && rep.resetAt === geminiSessionResetAt && rep.remainingPercentage === data.quotas.gemini_session?.remainingPercentage) ||
+              (hasGeminiWeekly && rep.resetAt === geminiWeeklyResetAt && rep.remainingPercentage === data.quotas.gemini_weekly?.remainingPercentage);
+
+            if (!sharesMainGeminiPool) {
+              normalizedQuotas.push({
+                name: "Gemini 4 Argon",
+                modelKey: "gemini_argon",
+                used: rep.used || 0,
+                total: rep.total || 0,
+                resetAt: rep.resetAt || null,
+                remainingPercentage: rep.remainingPercentage,
+              });
+            }
+          }
+
+          if (hasArgonWeekly) {
+            summaryModels.filter(([k]) => k === "gemini_argon_weekly").forEach(([modelKey, quota]) => {
+              normalizedQuotas.push({
+                name: quota.displayName || modelKey,
+                modelKey,
+                used: quota.used || 0,
+                total: quota.total || 0,
+                resetAt: quota.resetAt || null,
+                remainingPercentage: quota.remainingPercentage,
+              });
+            });
+          }
+
+          // 2. Claude & GPT Family:
           if (hasClaudeSession) {
             summaryModels.filter(([k]) => k === "claude_gpt_session").forEach(([modelKey, quota]) => {
               normalizedQuotas.push({
@@ -490,6 +581,20 @@ export function parseQuotaData(provider, data) {
                 remainingPercentage: rep.remainingPercentage,
               });
             }
+          }
+
+          // Show Claude & GPT weekly row if present
+          if (hasClaudeWeekly) {
+            summaryModels.filter(([k]) => k === "claude_gpt_weekly").forEach(([modelKey, quota]) => {
+              normalizedQuotas.push({
+                name: quota.displayName || modelKey,
+                modelKey,
+                used: quota.used || 0,
+                total: quota.total || 0,
+                resetAt: quota.resetAt || null,
+                remainingPercentage: quota.remainingPercentage,
+              });
+            });
           }
 
           // 3. Standalone Image Generation Models (unique usage)
@@ -873,36 +978,26 @@ export function parseQuotaData(provider, data) {
     return normalizedQuotas;
   }
 
-  // Antigravity: keep family groups together — Gemini (7d,5h) then Claude and GPT (7d,5h)
-  // Do NOT map only *_session into PROVIDER_MODELS order (that pushes weekly rows to the end).
-  if (provider?.toLowerCase() === "antigravity") {
-    const AG_FAMILY_ORDER = {
-      gemini_weekly: 0,
-      gemini_session: 1,
-      gemini: 1,
-      claude_gpt_weekly: 2,
-      claude_gpt_session: 3,
-      claude: 3,
-    };
-    normalizedQuotas.sort((a, b) => {
-      const keyA = a.modelKey || a.name || "";
-      const keyB = b.modelKey || b.name || "";
-      const orderA = AG_FAMILY_ORDER[keyA] ?? 50;
-      const orderB = AG_FAMILY_ORDER[keyB] ?? 50;
-      if (orderA !== orderB) return orderA - orderB;
-      return String(a.name || "").localeCompare(String(b.name || ""));
-    });
-    return normalizedQuotas;
+  // Antigravity: 存在 weekly/session 汇总桶时，按“Gemini(7d→5h) → Claude&GPT(7d→5h) → Argon”重排
+  if (provider?.toLowerCase() === "antigravity" && hasAntigravitySummary(normalizedQuotas)) {
+    return sortAntigravityQuotas(normalizedQuotas);
   }
 
   // Sort quotas according to PROVIDER_MODELS order
   const modelOrder = getModelsByProviderId(provider);
   if (modelOrder.length > 0) {
     const orderMap = new Map(modelOrder.map((m, i) => [m.id, i]));
-
+    
     normalizedQuotas.sort((a, b) => {
-      const keyA = a.modelKey || a.name;
-      const keyB = b.modelKey || b.name;
+      // Use modelKey for antigravity (mapped to family anchor), otherwise use name
+      let keyA = a.modelKey || a.name;
+      let keyB = b.modelKey || b.name;
+      if (keyA === "gemini_argon" || keyA === "gemini_argon_session") keyA = "gemini-4-argon-high";
+      if (keyA === "gemini" || keyA === "gemini_session") keyA = "gemini-3.8-flash-high";
+      if (keyA === "claude" || keyA === "claude_gpt_session") keyA = "claude-sonnet-4-6";
+      if (keyB === "gemini_argon" || keyB === "gemini_argon_session") keyB = "gemini-4-argon-high";
+      if (keyB === "gemini" || keyB === "gemini_session") keyB = "gemini-3.8-flash-high";
+      if (keyB === "claude" || keyB === "claude_gpt_session") keyB = "claude-sonnet-4-6";
       const orderA = orderMap.get(keyA) ?? 999;
       const orderB = orderMap.get(keyB) ?? 999;
       return orderA - orderB;
@@ -910,30 +1005,4 @@ export function parseQuotaData(provider, data) {
   }
 
   return normalizedQuotas;
-}
-
-export function getCodeBuddyCredits(quota) {
-  if (quota?.raw?.summary) {
-    return {
-      total: Number(quota.raw.summary.totalCapacity) || 0,
-      used: Number(quota.raw.summary.totalUsed) || 0,
-      remaining: Number(quota.raw.summary.totalRemaining) || 0,
-    };
-  }
-  let total = 0;
-  let used = 0;
-  let remaining = 0;
-  for (const q of quota?.quotas || []) {
-    const t = Number(q.total) || 0;
-    const u = Number(q.used) || 0;
-    const r = q.remaining !== undefined ? Number(q.remaining) : Math.max(0, t - u);
-    total += t;
-    used += u;
-    remaining += r;
-  }
-  return {
-    total: Number(total.toFixed(2)),
-    used: Number(used.toFixed(2)),
-    remaining: Number(remaining.toFixed(2)),
-  };
 }
